@@ -1,0 +1,5 @@
+[env]
+# The ONNX Runtime binaries that ort downloads are built for macOS 13.4.
+# Linking them for the default target (11.0) fails with an undefined
+# ___isPlatformVersionAtLeast symbol. Ignored on other platforms.
+MACOSX_DEPLOYMENT_TARGET = "13.4"
