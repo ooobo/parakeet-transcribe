@@ -808,6 +808,27 @@ fn finalize_segments(segments: &mut Vec<Segment>) {
     }
 }
 
+/// The model sometimes emits a word boundary as its own whitespace-only token
+/// (e.g. `["prepared", ",", " ", "vers", "us"]`). Fold each one into the
+/// following token as a leading space, so the word keeps its separator when
+/// whitespace tokens are later dropped.
+fn attach_space_tokens(raw_tokens: Vec<parakeet_rs::TimedToken>) -> Vec<parakeet_rs::TimedToken> {
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    let mut pending_space = false;
+    for mut t in raw_tokens {
+        if t.text.trim().is_empty() {
+            pending_space |= !t.text.is_empty();
+            continue;
+        }
+        if pending_space && !t.text.starts_with(char::is_whitespace) {
+            t.text.insert(0, ' ');
+        }
+        pending_space = false;
+        out.push(t);
+    }
+    out
+}
+
 /// Group raw token-level TimedTokens into sentence-level Segments,
 /// splitting on sentence-ending punctuation (`.`, `?`, `!`).
 fn group_tokens_into_sentences(raw_tokens: Vec<parakeet_rs::TimedToken>) -> Vec<Segment> {
@@ -878,7 +899,7 @@ fn transcribe_with_chunking(
         let result = parakeet.transcribe_samples(audio_samples, SAMPLE_RATE, 1, Some(ts_mode))?;
 
         if token_timestamps {
-            return Ok(group_tokens_into_sentences(result.tokens));
+            return Ok(group_tokens_into_sentences(attach_space_tokens(result.tokens)));
         }
 
         return Ok(result
@@ -915,10 +936,14 @@ fn transcribe_with_chunking(
         let chunk_start_time = start as f32 / SAMPLE_RATE as f32;
 
         let result = parakeet.transcribe_samples(chunk, SAMPLE_RATE, 1, Some(ts_mode))?;
+        let tokens = if token_timestamps {
+            attach_space_tokens(result.tokens)
+        } else {
+            result.tokens
+        };
 
         // Adjust timestamps and skip overlap/empty tokens (shared by both paths)
-        let adjusted_tokens: Vec<parakeet_rs::TimedToken> = result
-            .tokens
+        let adjusted_tokens: Vec<parakeet_rs::TimedToken> = tokens
             .into_iter()
             .filter_map(|mut t| {
                 t.start += chunk_start_time;
@@ -1655,6 +1680,38 @@ mod tests {
             serde_json::to_string(&spans[0]).unwrap(),
             r#"{"start":0.5,"end":12.25,"speaker":1}"#
         );
+    }
+
+    #[test]
+    fn test_attach_space_tokens() {
+        let tok = |text: &str, start: f32| parakeet_rs::TimedToken {
+            text: text.to_string(),
+            start,
+            end: start + 0.1,
+        };
+        let raw = vec![
+            tok(" prepared", 0.0),
+            tok(",", 0.1),
+            tok(" ", 0.2),
+            tok("vers", 0.3),
+            tok("us", 0.4),
+            tok(" New", 0.5),
+            tok(" ", 0.6),
+            tok("Zealand", 0.7),
+            tok(".", 0.8),
+        ];
+        let tokens = attach_space_tokens(raw);
+        let texts: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [" prepared", ",", " vers", "us", " New", " Zealand", "."]
+        );
+        // Timestamps of the receiving token are kept
+        assert_eq!(tokens[2].start, 0.3);
+
+        let segments = group_tokens_into_sentences(tokens);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, "prepared, versus New Zealand.");
     }
 
     #[test]
