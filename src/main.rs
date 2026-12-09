@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufRead, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -58,7 +59,7 @@ struct Args {
     #[arg(long)]
     tokens: bool,
 
-    /// Enable speaker diarization
+    /// Enable speaker diarization (Nemotron-3 Diarization, up to 8 speakers)
     #[arg(long)]
     diarize: bool,
 
@@ -462,31 +463,81 @@ fn ensure_model_files(model: &str, quantization: &str, debug: bool) -> Result<Pa
     Ok(model_dir)
 }
 
-fn ensure_sortformer_model(debug: bool) -> Result<PathBuf> {
+const DIARIZATION_REPO: &str = "altunenes/parakeet-rs";
+const DIARIZATION_FILE: &str = "nemotron3_diar_v3.onnx";
+
+fn ensure_diarization_model(debug: bool) -> Result<PathBuf> {
     let model_dir = dirs::cache_dir()
         .ok_or_else(|| eyre::eyre!("Could not find cache directory"))?
         .join("parakeet-tdt")
-        .join("sortformer-v2.1");
+        .join("nemotron-3-diarization");
     fs::create_dir_all(&model_dir)?;
 
-    let model_path = model_dir.join("diar_streaming_sortformer_4spk-v2.1.onnx");
+    let model_path = model_dir.join(DIARIZATION_FILE);
 
     if model_path.exists() {
-        status!(debug, "Using cached sortformer model from {model_dir:?}");
+        status!(debug, "Using cached Nemotron-3 diarization model from {model_dir:?}");
         return Ok(model_path);
     }
 
-    status!(debug, "Downloading sortformer v2.1 model...");
+    status!(debug, "Downloading Nemotron-3 diarization model (~400 MB)...");
     let api = Api::new().wrap_err("Failed to create HuggingFace API client")?;
-    let repo = api.model("altunenes/parakeet-rs".to_string());
+    let repo = api.model(DIARIZATION_REPO.to_string());
 
     let src = repo
-        .get("diar_streaming_sortformer_4spk-v2.1.onnx")
-        .wrap_err("Failed to download sortformer model")?;
-    fs::copy(&src, &model_path).wrap_err("Failed to copy sortformer model")?;
+        .get(&format!("nemotron-3-diarization/{DIARIZATION_FILE}"))
+        .wrap_err("Failed to download Nemotron-3 diarization model")?;
+    fs::copy(&src, &model_path).wrap_err("Failed to copy Nemotron-3 diarization model")?;
 
-    status!(debug, "Sortformer model downloaded to {model_dir:?}");
+    status!(debug, "Nemotron-3 diarization model downloaded to {model_dir:?}");
     Ok(model_path)
+}
+
+// ------------------------------------------------------------
+// ONNX Runtime setup
+// ------------------------------------------------------------
+
+/// The process-wide ONNX Runtime environment. parakeet-rs requires one, and
+/// every model should share it, so it is built once and reused (including
+/// across the repeated `run()` calls made by `--benchmark`).
+static ORT_ENV: OnceLock<parakeet_rs::ort::environment::Environment> = OnceLock::new();
+
+fn exec_config(threads: usize) -> Result<ExecutionConfig> {
+    let env = match ORT_ENV.get() {
+        Some(env) => env.clone(),
+        None => {
+            let env = parakeet_rs::ort::init()
+                .build()
+                .map_err(|e| eyre::eyre!("Failed to initialize ONNX Runtime: {e}"))?;
+            ORT_ENV.get_or_init(|| env).clone()
+        }
+    };
+    Ok(ExecutionConfig::new()
+        .with_intra_threads(threads)
+        .with_environment(env))
+}
+
+/// Load the Nemotron-3 diarization model and run it over the whole file.
+fn run_diarization(audio: Vec<f32>, threads: usize, debug: bool) -> Result<Vec<SpeakerSegment>> {
+    status!(debug, "Loading Nemotron-3 diarization model...");
+    let model_path = ensure_diarization_model(debug)
+        .wrap_err("Failed to download Nemotron-3 diarization model")?;
+
+    // Default DiarizationConfig reproduces NeMo's behaviour for this model, and
+    // the default (offline) streaming profile is the fastest choice for files.
+    let mut sortformer = Sortformer::with_config(
+        &model_path,
+        Some(exec_config(threads)?),
+        DiarizationConfig::default(),
+    )
+    .wrap_err("Failed to load Nemotron-3 diarization model")?;
+
+    status!(debug, "Running speaker diarization...");
+    let segs = sortformer
+        .diarize(audio, SAMPLE_RATE, 1)
+        .wrap_err("Diarization failed")?;
+    status!(debug, "Found {} speaker segments", segs.len());
+    Ok(segs)
 }
 
 // ------------------------------------------------------------
@@ -1081,6 +1132,9 @@ fn run(args: &ResolvedArgs) -> Result<()> {
 
     // When diarizing, run diarization and transcription in parallel to cut wall time.
     // When not diarizing, run transcription with streaming output.
+    // Create the shared ONNX Runtime environment up front, before any threads.
+    exec_config(total_threads)?;
+
     let (speaker_segments, mut segments) = if args.diarize {
         let audio_for_diarize = audio_samples.clone();
         let half_threads = (total_threads / 2).max(1);
@@ -1092,36 +1146,13 @@ fn run(args: &ResolvedArgs) -> Result<()> {
 
         let result: Result<(Vec<SpeakerSegment>, Vec<Segment>)> = std::thread::scope(|s| {
             let diarize_handle = s.spawn(|| -> Result<Vec<SpeakerSegment>> {
-                status!(debug, "Loading sortformer model...");
-                let sortformer_path = ensure_sortformer_model(debug)
-                    .wrap_err("Failed to download sortformer model")?;
-
-                let exec_config = ExecutionConfig::new().with_intra_threads(half_threads);
-                let mut sortformer = Sortformer::with_config(
-                    sortformer_path.to_str().unwrap(),
-                    Some(exec_config),
-                    DiarizationConfig::callhome(),
-                )
-                .wrap_err("Failed to load sortformer model")?;
-
-                // Use smaller chunks for faster inference — halves the input
-                // size per ONNX call (attention is quadratic in chunk size)
-                sortformer.chunk_len = 62;
-                sortformer.fifo_len = 62;
-                sortformer.spkcache_len = 94;
-
-                status!(debug, "Running speaker diarization...");
-                let segs = sortformer
-                    .diarize(audio_for_diarize, SAMPLE_RATE, 1)
-                    .wrap_err("Diarization failed")?;
-                status!(debug, "Found {} speaker segments", segs.len());
-                Ok(segs)
+                run_diarization(audio_for_diarize, half_threads, debug)
             });
 
             let transcribe_handle = s.spawn(|| -> Result<Vec<Segment>> {
                 status!(debug, "Loading model...");
-                let exec_config = ExecutionConfig::new().with_intra_threads(half_threads);
-                let mut parakeet = ParakeetTDT::from_pretrained(&model_dir, Some(exec_config))
+                let mut parakeet =
+                    ParakeetTDT::from_pretrained(&model_dir, Some(exec_config(half_threads)?))
                     .wrap_err("Failed to load Parakeet TDT model")?;
 
                 status!(debug, "Transcribing...");
@@ -1148,8 +1179,7 @@ fn run(args: &ResolvedArgs) -> Result<()> {
         (Some(speaker_segs), transcript_segs)
     } else {
         status!(debug, "Loading model...");
-        let exec_config = ExecutionConfig::new().with_intra_threads(total_threads);
-        let mut parakeet = ParakeetTDT::from_pretrained(&model_dir, Some(exec_config))
+        let mut parakeet = ParakeetTDT::from_pretrained(&model_dir, Some(exec_config(total_threads)?))
             .wrap_err("Failed to load Parakeet TDT model")?;
 
         status!(debug, "Transcribing...");
