@@ -63,6 +63,10 @@ struct Args {
     #[arg(long)]
     diarize: bool,
 
+    /// Run only speaker diarization (no transcription) and output speaker segments
+    #[arg(long)]
+    diarize_only: bool,
+
     /// Show verbose status messages on stderr
     #[arg(long)]
     debug: bool,
@@ -155,6 +159,7 @@ struct ResolvedArgs {
     timestamps: bool,
     tokens: bool,
     diarize: bool,
+    diarize_only: bool,
     debug: bool,
     completion_marker: Option<String>,
     /// Suppress transcript output (used during benchmark runs).
@@ -165,7 +170,12 @@ impl ResolvedArgs {
     fn from_args_and_config(args: &Args, config: &SavedConfig) -> Self {
         // If the user passed any boolean flag on the CLI, ignore config
         // booleans entirely and use only the CLI values.
-        let any_flag = args.json || args.timestamps || args.tokens || args.diarize || args.debug;
+        let any_flag = args.json
+            || args.timestamps
+            || args.tokens
+            || args.diarize
+            || args.diarize_only
+            || args.debug;
 
         Self {
             audio_file: args.audio_file.clone().unwrap_or_default(),
@@ -187,6 +197,7 @@ impl ResolvedArgs {
             } else {
                 args.diarize || config.diarize
             },
+            diarize_only: args.diarize_only,
             debug: if any_flag {
                 args.debug
             } else {
@@ -361,6 +372,36 @@ struct Token {
     start: f32,
     #[serde(serialize_with = "serialize_f32_2dp::serialize")]
     end: f32,
+}
+
+/// A speaker segment as output by `--diarize-only --json`.
+#[derive(Serialize, Debug)]
+struct SpeakerSpan {
+    #[serde(serialize_with = "serialize_f32_2dp::serialize")]
+    start: f32,
+    #[serde(serialize_with = "serialize_f32_2dp::serialize")]
+    end: f32,
+    speaker: usize,
+}
+
+impl SpeakerSpan {
+    fn from_segment(seg: &SpeakerSegment) -> Self {
+        Self {
+            start: seg.start as f32 / SAMPLE_RATE as f32,
+            end: seg.end as f32 / SAMPLE_RATE as f32,
+            speaker: seg.speaker_id,
+        }
+    }
+
+    /// Text line, e.g. `[00:03 - 00:12] Speaker 1`.
+    fn to_line(&self) -> String {
+        format!(
+            "[{} - {}] Speaker {}",
+            format_mmss(self.start),
+            format_mmss(self.end),
+            self.speaker
+        )
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -966,10 +1007,14 @@ fn transcribe_with_chunking(
 // Output helpers
 // ------------------------------------------------------------
 
-fn format_timestamp(seconds: f32) -> String {
+fn format_mmss(seconds: f32) -> String {
     let m = (seconds / 60.0) as u32;
     let s = (seconds % 60.0) as u32;
-    format!("[{:02}:{:02}]", m, s)
+    format!("{:02}:{:02}", m, s)
+}
+
+fn format_timestamp(seconds: f32) -> String {
+    format!("[{}]", format_mmss(seconds))
 }
 
 fn copy_to_clipboard(text: &str) {
@@ -1068,19 +1113,16 @@ fn group_by_speaker(segments: &[Segment]) -> Vec<SpeakerTurn> {
 // Main logic
 // ------------------------------------------------------------
 
-fn run(args: &ResolvedArgs) -> Result<()> {
-    let start_time = Instant::now();
-
-    let audio_path = Path::new(&args.audio_file);
-    if !audio_path.exists() {
-        return Err(eyre::eyre!("Audio file not found: {}", args.audio_file));
+/// Reject invalid flag combinations and values.
+fn validate_args(args: &ResolvedArgs) -> Result<()> {
+    if args.diarize_only && args.tokens {
+        return Err(eyre::eyre!("--tokens cannot be used with --diarize-only"));
     }
 
     if args.tokens && !args.json {
         return Err(eyre::eyre!("--tokens requires --json"));
     }
 
-    // Validate quantization
     let quantization = args.quantization.to_lowercase();
     if quantization != "int8" && quantization != "none" {
         return Err(eyre::eyre!(
@@ -1089,12 +1131,97 @@ fn run(args: &ResolvedArgs) -> Result<()> {
         ));
     }
 
+    Ok(())
+}
+
+/// Speaker segments sorted by start time (then speaker), as output spans.
+fn speaker_spans(mut segs: Vec<SpeakerSegment>) -> Vec<SpeakerSpan> {
+    segs.sort_by_key(|s| (s.start, s.speaker_id));
+    segs.iter().map(SpeakerSpan::from_segment).collect()
+}
+
+/// `--diarize-only`: run the diarizer alone (the ASR model is never
+/// downloaded or loaded) and output the speaker segments.
+fn run_diarize_only(
+    args: &ResolvedArgs,
+    audio_path: &Path,
+    filename: &str,
+    start_time: Instant,
+) -> Result<()> {
+    let debug = args.debug;
+
+    status!(debug, "Loading audio...");
+    let audio_samples = load_audio_native(audio_path, debug)?;
+    let duration = audio_samples.len() as f32 / SAMPLE_RATE as f32;
+    status!(
+        debug,
+        "Loaded {:.1}s of audio ({} samples)",
+        duration,
+        audio_samples.len()
+    );
+
+    if !args.quiet {
+        eprintln!("Diarizing {} of {:.0}s...", filename, duration);
+    }
+
+    let total_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let spans = speaker_spans(run_diarization(audio_samples, total_threads, debug)?);
+
+    if args.quiet {
+        return Ok(());
+    }
+
+    if args.json {
+        for span in &spans {
+            println!("{}", serde_json::to_string(span)?);
+        }
+        std::io::stdout().flush()?;
+    } else {
+        let separator = "=============================================";
+        let lines: Vec<String> = spans.iter().map(SpeakerSpan::to_line).collect();
+
+        eprintln!();
+        eprintln!("{}", separator);
+        eprintln!();
+        for line in &lines {
+            println!("{}", line);
+        }
+        eprintln!();
+        eprintln!("{}", separator);
+
+        copy_to_clipboard(&lines.join("\n"));
+        eprint!(
+            "\nDiarized in {:.2}s, speaker segments copied to clipboard.",
+            start_time.elapsed().as_secs_f32()
+        );
+    }
+
+    Ok(())
+}
+
+fn run(args: &ResolvedArgs) -> Result<()> {
+    let start_time = Instant::now();
+
+    let audio_path = Path::new(&args.audio_file);
+    if !audio_path.exists() {
+        return Err(eyre::eyre!("Audio file not found: {}", args.audio_file));
+    }
+
+    validate_args(args)?;
+    let quantization = args.quantization.to_lowercase();
+
     let debug = args.debug;
 
     let filename = audio_path
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_else(|| args.audio_file.clone());
+
+    if args.diarize_only {
+        return run_diarize_only(args, audio_path, &filename, start_time);
+    }
 
     status!(
         debug,
@@ -1353,6 +1480,7 @@ fn run_benchmark(args: &Args, config: &SavedConfig) {
     base.timestamps = false;
     base.tokens = false;
     base.diarize = false;
+    base.diarize_only = false;
     base.debug = false;
     base.completion_marker = None;
     base.quiet = true;
@@ -1395,6 +1523,13 @@ fn run_benchmark(args: &Args, config: &SavedConfig) {
                 json: true,
                 tokens: true,
                 diarize: true,
+                ..base.clone()
+            },
+        ),
+        (
+            "--diarize-only",
+            ResolvedArgs {
+                diarize_only: true,
                 ..base
             },
         ),
@@ -1455,6 +1590,71 @@ mod tests {
         assert_eq!(clean_segment_text("hello , world"), "hello , world");
         // Normal text unchanged
         assert_eq!(clean_segment_text("hello world"), "hello world");
+    }
+
+    fn resolve(cli: &[&str], config: &SavedConfig) -> ResolvedArgs {
+        let mut argv = vec!["parakeet-transcribe", "audio.wav"];
+        argv.extend_from_slice(cli);
+        ResolvedArgs::from_args_and_config(&Args::try_parse_from(argv).unwrap(), config)
+    }
+
+    #[test]
+    fn test_diarize_only_counts_as_cli_flag() {
+        let config = SavedConfig {
+            timestamps: true,
+            diarize: true,
+            debug: true,
+            ..SavedConfig::default()
+        };
+
+        // No flags: saved booleans apply
+        let r = resolve(&[], &config);
+        assert!(!r.diarize_only && r.diarize && r.timestamps && r.debug);
+
+        // --diarize-only overrides the saved booleans like any other flag
+        let r = resolve(&["--diarize-only"], &config);
+        assert!(r.diarize_only);
+        assert!(!r.diarize && !r.timestamps && !r.debug);
+    }
+
+    #[test]
+    fn test_diarize_only_rejects_tokens() {
+        let config = SavedConfig::default();
+
+        let err = validate_args(&resolve(&["--diarize-only", "--json", "--tokens"], &config))
+            .unwrap_err();
+        assert!(err.to_string().contains("--diarize-only"));
+
+        assert!(validate_args(&resolve(&["--diarize-only"], &config)).is_ok());
+        assert!(validate_args(&resolve(&["--diarize-only", "--json"], &config)).is_ok());
+        assert!(validate_args(&resolve(&["--tokens"], &config)).is_err());
+        assert!(validate_args(&resolve(&["--json", "--tokens"], &config)).is_ok());
+    }
+
+    #[test]
+    fn test_speaker_spans_output() {
+        let segs = vec![
+            SpeakerSegment {
+                start: 16_000 * 75,
+                end: 16_000 * 80,
+                speaker_id: 0,
+            },
+            SpeakerSegment {
+                start: 8_000,
+                end: 16_000 * 12 + 4_000,
+                speaker_id: 1,
+            },
+        ];
+        let spans = speaker_spans(segs);
+
+        // Sorted by start time
+        assert_eq!(spans[0].speaker, 1);
+        assert_eq!(spans[0].to_line(), "[00:00 - 00:12] Speaker 1");
+        assert_eq!(spans[1].to_line(), "[01:15 - 01:20] Speaker 0");
+        assert_eq!(
+            serde_json::to_string(&spans[0]).unwrap(),
+            r#"{"start":0.5,"end":12.25,"speaker":1}"#
+        );
     }
 
     #[test]
