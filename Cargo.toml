@@ -1,7 +1,7 @@
 [package]
 name = "parakeet-transcribe"
 description = "simple one binary transcription using parakeet-rs"
-version = "0.2.0"
+version = "0.4.0"
 authors = ["ooobo"]
 edition = "2021"
 repository = "https://github.com/ooobo/parakeet-transcribe"
