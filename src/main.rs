@@ -829,56 +829,115 @@ fn attach_space_tokens(raw_tokens: Vec<parakeet_rs::TimedToken>) -> Vec<parakeet
     out
 }
 
+/// Whether a token starts a new word (after `attach_space_tokens`, word-start
+/// tokens carry a leading space).
+fn starts_word(t: &parakeet_rs::TimedToken) -> bool {
+    t.text.starts_with(char::is_whitespace)
+}
+
+/// Whether a sentence ends after `tokens[i]`: the token ends in `.`, `?` or
+/// `!` and the next token (if any) starts a new word, so "3.5" is not split.
+fn ends_sentence_at(tokens: &[parakeet_rs::TimedToken], i: usize) -> bool {
+    tokens[i].text.trim().ends_with(['.', '?', '!'])
+        && tokens.get(i + 1).map_or(true, starts_word)
+}
+
 /// Group raw token-level TimedTokens into sentence-level Segments,
 /// splitting on sentence-ending punctuation (`.`, `?`, `!`).
 fn group_tokens_into_sentences(raw_tokens: Vec<parakeet_rs::TimedToken>) -> Vec<Segment> {
+    let tokens: Vec<parakeet_rs::TimedToken> = raw_tokens
+        .into_iter()
+        .filter(|t| !t.text.trim().is_empty())
+        .collect();
+
     let mut segments: Vec<Segment> = Vec::new();
-    let mut current_tokens: Vec<Token> = Vec::new();
-    let mut sentence_text = String::new();
-    let mut sentence_start: Option<f32> = None;
-    let mut sentence_end: f32 = 0.0;
-
-    for t in raw_tokens {
-        if t.text.trim().is_empty() {
-            continue;
-        }
-        if sentence_start.is_none() {
-            sentence_start = Some(t.start);
-        }
-        sentence_text.push_str(&t.text);
-        sentence_end = t.end;
-        current_tokens.push(Token {
-            token: t.text.clone(),
-            start: t.start,
-            end: t.end,
-        });
-
-        let trimmed = t.text.trim();
-        if trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!') {
+    let mut sentence_start = 0;
+    for i in 0..tokens.len() {
+        if i + 1 == tokens.len() || ends_sentence_at(&tokens, i) {
+            let sentence = &tokens[sentence_start..=i];
             segments.push(Segment {
-                text: sentence_text.trim().to_string(),
-                start: sentence_start.unwrap_or(0.0),
-                end: sentence_end,
+                text: sentence
+                    .iter()
+                    .map(|t| t.text.as_str())
+                    .collect::<String>()
+                    .trim()
+                    .to_string(),
+                start: sentence[0].start,
+                end: sentence[sentence.len() - 1].end,
                 speaker: None,
-                tokens: Some(std::mem::take(&mut current_tokens)),
+                tokens: Some(
+                    sentence
+                        .iter()
+                        .map(|t| Token {
+                            token: t.text.clone(),
+                            start: t.start,
+                            end: t.end,
+                        })
+                        .collect(),
+                ),
             });
-            sentence_text.clear();
-            sentence_start = None;
+            sentence_start = i + 1;
         }
-    }
-
-    // Flush remaining tokens as a final segment
-    if !current_tokens.is_empty() {
-        segments.push(Segment {
-            text: sentence_text.trim().to_string(),
-            start: sentence_start.unwrap_or(0.0),
-            end: sentence_end,
-            speaker: None,
-            tokens: Some(current_tokens),
-        });
     }
 
     segments
+}
+
+/// Sentence segments from tokens, with or without the per-token detail.
+fn tokens_to_segments(tokens: Vec<parakeet_rs::TimedToken>, token_timestamps: bool) -> Vec<Segment> {
+    let mut segments = group_tokens_into_sentences(tokens);
+    if !token_timestamps {
+        for seg in &mut segments {
+            seg.tokens = None;
+        }
+    }
+    segments
+}
+
+/// Keep this far (seconds) from either edge of an overlap when choosing where
+/// to switch chunks: the model is unreliable right at a chunk's edges (it
+/// tends to invent a full stop where the audio was cut, and capitalise the
+/// first word of a chunk).
+const CUT_EDGE_MARGIN: f32 = 2.0;
+
+/// Choose where to switch from one chunk's transcript to the next within
+/// their overlap `[overlap_start, overlap_end]` (absolute seconds), using the
+/// earlier chunk's tokens: the widest gap between two words near the middle
+/// of the overlap, so no word is split or seen twice. Returns a time inside
+/// that gap.
+fn choose_cut(tokens: &[parakeet_rs::TimedToken], overlap_start: f32, overlap_end: f32) -> f32 {
+    let mid = (overlap_start + overlap_end) / 2.0;
+    let reach = ((overlap_end - overlap_start) / 2.0 - CUT_EDGE_MARGIN).max(0.0);
+
+    // (gap, distance from mid, cut time)
+    let mut best: Option<(f32, f32, f32)> = None;
+    for pair in tokens.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let dist = (b.start - mid).abs();
+        if !starts_word(b) || dist > reach {
+            continue;
+        }
+        let gap = (b.start - a.end).max(0.0);
+        let cut = (a.end.min(b.start) + b.start) / 2.0;
+        let better = match best {
+            None => true,
+            Some((best_gap, best_dist, _)) => {
+                gap > best_gap + 0.01 || ((gap - best_gap).abs() <= 0.01 && dist < best_dist)
+            }
+        };
+        if better {
+            best = Some((gap, dist, cut));
+        }
+    }
+    best.map_or(mid, |(_, _, cut)| cut)
+}
+
+/// Index after the last complete sentence in `tokens` (0 if there is none).
+fn complete_sentences_len(tokens: &[parakeet_rs::TimedToken]) -> usize {
+    (0..tokens.len().saturating_sub(1))
+        .rev()
+        .find(|&i| ends_sentence_at(tokens, i))
+        .map_or(0, |i| i + 1)
 }
 
 fn transcribe_with_chunking(
@@ -889,13 +948,13 @@ fn transcribe_with_chunking(
     mut on_segments: Option<&mut dyn FnMut(&[Segment])>,
 ) -> Result<Vec<Segment>> {
     let duration = audio_samples.len() as f32 / SAMPLE_RATE as f32;
-    let ts_mode = if token_timestamps {
-        TimestampMode::Tokens
-    } else {
-        TimestampMode::Sentences
-    };
 
     if duration <= chunk_duration {
+        let ts_mode = if token_timestamps {
+            TimestampMode::Tokens
+        } else {
+            TimestampMode::Sentences
+        };
         let result = parakeet.transcribe_samples(audio_samples, SAMPLE_RATE, 1, Some(ts_mode))?;
 
         if token_timestamps {
@@ -916,113 +975,81 @@ fn transcribe_with_chunking(
             .collect());
     }
 
-    // Long file - process in chunks
+    // Long file: transcribe overlapping chunks at token level. In each overlap
+    // pick one switch point (see `choose_cut`); the earlier chunk supplies the
+    // tokens before it and the later chunk those from it on. Sentences are
+    // grouped from the merged tokens, so a sentence spanning a chunk boundary
+    // comes out whole.
     let chunk_samples = (chunk_duration * SAMPLE_RATE as f32) as usize;
     let overlap_samples = (OVERLAP_DURATION * SAMPLE_RATE as f32) as usize;
     let stride = chunk_samples - overlap_samples;
-
-    let mut all_segments: Vec<Segment> = Vec::new();
     let total_samples = audio_samples.len();
 
-    // Buffer one chunk's segments to handle cross-chunk orphaned punctuation
-    let mut buffered_segments: Vec<Segment> = Vec::new();
+    let mut all_segments: Vec<Segment> = Vec::new();
+    // Merged tokens not yet output as segments.
+    let mut pending: Vec<parakeet_rs::TimedToken> = Vec::new();
+    // The latest chunk's tokens from the last switch point on; the ones before
+    // the next switch point are moved to `pending` once it is known.
+    let mut carry: Vec<parakeet_rs::TimedToken> = Vec::new();
+    let mut last_cut = 0.0f32;
+    let mut prev_end_time = 0.0f32;
+
+    let mut emit = |segments: Vec<Segment>, all: &mut Vec<Segment>| {
+        let mut segments = segments;
+        finalize_segments(&mut segments);
+        if let Some(ref mut cb) = on_segments {
+            cb(&segments);
+        }
+        all.extend(segments);
+    };
 
     let mut start = 0;
-    let mut chunk_idx = 0;
-
-    while start < total_samples {
+    loop {
         let end = (start + chunk_samples).min(total_samples);
-        let chunk: Vec<f32> = audio_samples[start..end].to_vec();
         let chunk_start_time = start as f32 / SAMPLE_RATE as f32;
+        let chunk: Vec<f32> = audio_samples[start..end].to_vec();
 
-        let result = parakeet.transcribe_samples(chunk, SAMPLE_RATE, 1, Some(ts_mode))?;
-        let tokens = if token_timestamps {
-            attach_space_tokens(result.tokens)
-        } else {
-            result.tokens
-        };
-
-        // Adjust timestamps and skip overlap/empty tokens (shared by both paths)
-        let adjusted_tokens: Vec<parakeet_rs::TimedToken> = tokens
+        let result =
+            parakeet.transcribe_samples(chunk, SAMPLE_RATE, 1, Some(TimestampMode::Tokens))?;
+        let tokens: Vec<parakeet_rs::TimedToken> = attach_space_tokens(result.tokens)
             .into_iter()
-            .filter_map(|mut t| {
+            .map(|mut t| {
                 t.start += chunk_start_time;
                 t.end += chunk_start_time;
-
-                if chunk_idx > 0 {
-                    let overlap_end = chunk_start_time + OVERLAP_DURATION;
-                    if t.start < overlap_end {
-                        if let Some(last) = buffered_segments.last().or(all_segments.last()) {
-                            if t.start < last.end {
-                                return None;
-                            }
-                        }
-                    }
-                }
-
-                if t.text.trim().is_empty() {
-                    return None;
-                }
-                Some(t)
+                t
             })
             .collect();
 
-        let mut chunk_segments: Vec<Segment> = if token_timestamps {
-            group_tokens_into_sentences(adjusted_tokens)
+        if start == 0 {
+            carry = tokens;
         } else {
-            adjusted_tokens
-                .into_iter()
-                .map(|t| Segment {
-                    text: t.text,
-                    start: t.start,
-                    end: t.end,
-                    speaker: None,
-                    tokens: None,
-                })
-                .collect()
-        };
+            let cut = choose_cut(&carry, chunk_start_time, prev_end_time).max(last_cut);
+            pending.extend(carry.drain(..).filter(|t| t.start < cut));
+            carry = match tokens.iter().position(|t| t.start >= cut && starts_word(t)) {
+                Some(first) => tokens[first..].to_vec(),
+                None => Vec::new(),
+            };
+            last_cut = cut;
 
-        if !buffered_segments.is_empty() {
-            // Merge orphaned punctuation at the boundary: check if the first
-            // new segment is just punctuation that belongs on the last buffered one
-            let mut combined = buffered_segments;
-            combined.append(&mut chunk_segments);
-            finalize_segments(&mut combined);
-
-            // Split back: the original buffered segments are now finalized
-            // Find the split point — segments whose start time is >= chunk_start_time
-            // belong to the new chunk (accounting for overlap dedup)
-            let split_idx = combined
-                .iter()
-                .position(|s| s.start >= chunk_start_time - OVERLAP_DURATION)
-                .unwrap_or(combined.len());
-
-            chunk_segments = combined.split_off(split_idx);
-            let finalized = combined;
-
-            if let Some(ref mut cb) = on_segments {
-                cb(&finalized);
+            // Output every sentence that is now complete
+            let done = complete_sentences_len(&pending);
+            if done > 0 {
+                let rest = pending.split_off(done);
+                let finished = std::mem::replace(&mut pending, rest);
+                emit(tokens_to_segments(finished, token_timestamps), &mut all_segments);
             }
-            all_segments.extend(finalized);
         }
 
-        buffered_segments = chunk_segments;
-
-        chunk_idx += 1;
-        start += stride;
-
+        prev_end_time = end as f32 / SAMPLE_RATE as f32;
         if end >= total_samples {
             break;
         }
+        start += stride;
     }
 
-    // Flush remaining buffered segments
-    if !buffered_segments.is_empty() {
-        finalize_segments(&mut buffered_segments);
-        if let Some(cb) = on_segments {
-            cb(&buffered_segments);
-        }
-        all_segments.extend(buffered_segments);
+    pending.append(&mut carry);
+    if !pending.is_empty() {
+        emit(tokens_to_segments(pending, token_timestamps), &mut all_segments);
     }
 
     Ok(all_segments)
@@ -1146,6 +1173,13 @@ fn validate_args(args: &ResolvedArgs) -> Result<()> {
 
     if args.tokens && !args.json {
         return Err(eyre::eyre!("--tokens requires --json"));
+    }
+
+    if args.chunk_duration <= OVERLAP_DURATION {
+        return Err(eyre::eyre!(
+            "--chunk-duration must be more than {} seconds",
+            OVERLAP_DURATION
+        ));
     }
 
     let quantization = args.quantization.to_lowercase();
@@ -1712,6 +1746,64 @@ mod tests {
         let segments = group_tokens_into_sentences(tokens);
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].text, "prepared, versus New Zealand.");
+    }
+
+    fn timed(words: &[(&str, f32, f32)]) -> Vec<parakeet_rs::TimedToken> {
+        words
+            .iter()
+            .map(|&(text, start, end)| parakeet_rs::TimedToken {
+                text: text.to_string(),
+                start,
+                end,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_sentences_not_split_inside_numbers() {
+        let tokens = timed(&[
+            (" It", 0.0, 0.1),
+            (" is", 0.1, 0.2),
+            (" 3", 0.2, 0.3),
+            (".", 0.3, 0.4),
+            ("5", 0.4, 0.5),
+            (".", 0.5, 0.6),
+            (" Next", 0.7, 0.8),
+            (".", 0.8, 0.9),
+        ]);
+        let segments = group_tokens_into_sentences(tokens.clone());
+        let texts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["It is 3.5.", "Next."]);
+
+        // Only "It is 3.5." is known to be complete: "Next." may continue
+        assert_eq!(complete_sentences_len(&tokens), 6);
+        assert_eq!(complete_sentences_len(&tokens[..5]), 0);
+    }
+
+    #[test]
+    fn test_choose_cut_prefers_widest_gap_near_middle() {
+        // Overlap 105..120, middle 112.5, cuts considered within 112.5 ± 5.5
+        let tokens = timed(&[
+            (" one", 104.0, 104.3),
+            (" two", 106.5, 106.7),   // 2.2s gap, but outside the window
+            (" three", 107.2, 109.5), // 0.5s gap
+            (" four", 110.5, 110.8),  // 1.0s gap: widest in the window
+            ("teen", 110.8, 111.0),   // not a word start
+            (" five", 111.2, 112.0),
+            (" six", 112.1, 112.5),
+        ]);
+        let cut = choose_cut(&tokens, 105.0, 120.0);
+        assert!((cut - 110.0).abs() < 1e-4, "cut = {cut}");
+
+        // No words in the window: fall back to the middle
+        assert_eq!(choose_cut(&tokens[..1], 105.0, 120.0), 112.5);
+    }
+
+    #[test]
+    fn test_chunk_duration_must_exceed_overlap() {
+        let config = SavedConfig::default();
+        assert!(validate_args(&resolve(&["--chunk-duration", "15"], &config)).is_err());
+        assert!(validate_args(&resolve(&["--chunk-duration", "30"], &config)).is_ok());
     }
 
     #[test]
